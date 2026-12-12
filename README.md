@@ -1,61 +1,55 @@
 # WhatsApp order parser
 
-A retail pharmacy receives orders through WhatsApp alongside stock inquiries, greetings, and unrelated messages. This project turns those chats into episodes, identifies the ones that need the pharmacy's attention, and classifies the stage of each order. I tested when a local model can make the call and when a larger language model would be worth using.
+**Can a pharmacy filter out unrelated WhatsApp conversations without losing customer requests?** A missed stock inquiry can cost a sale. An unrelated message that gets through takes staff time. I tested three models on messages from previously unseen phone numbers, then simulated sending uncertain cases to an LLM.
 
-| Dataset | Evaluation | Estimated input-token savings |
-| --- | --- | --- |
-| 17,498 messages across 1,131 chats | 543 test episodes from held-out phones | 47.4% in the handoff simulation |
+[Open the Colab notebook](WhatsApp%20order%20parser%20colab.ipynb)
 
-```mermaid
-flowchart LR
-    A["WhatsApp messages"] --> B["Group into episodes"]
-    B --> C["Score order relevance"]
-    C -->|"Below cutoff"| D["Classify as unrelated"]
-    C -->|"At or above cutoff"| E["Predict order status"]
-    E -->|"High confidence"| F["Accept order and status"]
-    E -->|"Lower confidence"| G["Defer to LLM (simulated)"]
-```
+## Where does one conversation end?
 
-## From messages to orders
+I merged a read-only database export with WhatsApp archives, removed duplicates, and grouped **17,498 messages into 1,131 chats** by verified phone number. Each chat can contain several orders. I split it into episodes whenever the gap between consecutive messages exceeded **both 36 hours and the chat’s mean gap**.
 
-The frozen dataset contains **17,498 messages across 1,131 chats**. I merged a read-only database export with WhatsApp archives, deduplicated messages, and grouped them by verified phone number. Within each chat, a new episode starts when a pause exceeds both **36 hours** and that chat's average gap. The floor keeps routine overnight pauses from splitting one conversation.
+![One anonymous chat splits into three episodes with a 7.6-hour mean gap and two with the 36-hour minimum.](readme-assets/episode-boundaries.png)
 
-![Synthetic timeline comparing mean-only segmentation with a 36-hour minimum gap](readme-assets/segmentation-example.png)
+Both rows show the same 11 messages. Dots overlap when messages arrive close together. The 36-hour minimum keeps a reply almost a day later in the first episode, while a 49-hour pause starts a new one. Across **434 chats** the minimum changed the boundaries, reducing the dataset from **3,509 to 2,746 episodes**. Each episode gets one prediction.
 
-In this synthetic example, the 18-hour pause stays inside the first episode and the 50-hour pause starts a new one.
+## Why accuracy can be misleading
 
-### How I labeled the data
+I used LLMs to propose labels from message text, sender direction, and attachment descriptions. A stock question counts as an inquiry. A request to pack or send a product can confirm an order. I reviewed flagged cases and model disagreements, logged corrections, and excluded 39 episodes whose order labels remained uncertain. The remaining **2,707 episodes** have silver labels that combine model judgments with targeted human review.
 
-I used large language models to propose **silver labels**, or working labels, from message text, who sent it, and saved attachment descriptions. I wrote business rules for ambiguous cases. For example, a stock question counts as order-related but stays at `inquiry`, while a request to pack or send an item can establish `confirmed`. I reviewed flagged cases and disagreements, recorded corrections in audit files, and kept **39 unresolved order-level cases** out of the modeling set. That left **2,707 episodes**. The labels combine model judgments and targeted human review, so the scores measure agreement with a reviewed reference set.
+![Episode counts by label. Confirmed and inquiry dominate, with only 95 unrelated episodes and 54 completed episodes.](readme-assets/episode-labels.png)
 
-## What worked
+Calling every episode order-related would score **96.5% accuracy** and filter out nothing. I therefore measured how many unrelated episodes each model caught and how many customer requests it missed. I also measured macro F1 across all six outcomes so that rare stages such as completed count as much as confirmed.
 
-![Held-out comparison of the word baseline, tuned classical pipeline, and MuRIL](readme-assets/model-comparison.png)
+## What the models missed
 
-I kept all episodes from a phone in the same split, so the models were evaluated on separate phone groups. The **tuned classical pipeline** was strongest on this Colab run. A linear SVM used word and character features to flag unrelated messages, while logistic regression predicted the order stage. It found **8 of 13 unrelated episodes** and missed **2 of 530 order-related episodes** at its validation-selected cutoff. The simpler word baseline missed only one order, so I used it as the relevance filter in a follow-up handoff experiment and paired it with the tuned status classifier.
+I kept each phone in a single split and selected thresholds on validation phones with a **99% order-recall target**. The same 543 test episodes were used for all three models. Each row below shows counts and percentages within one reference class.
 
-![Held-out operating points showing unrelated episodes filtered versus genuine order-related episodes missed](readme-assets/cutoff-tradeoff.png)
+![Test confusion matrices. The word baseline missed 1 of 530 order-related episodes, the tuned pipeline missed 2, and MuRIL missed 6. They filtered 6, 8, and 5 of 13 unrelated episodes respectively.](readme-assets/routing-errors.png)
 
-### Precision–recall across cutoffs
+The **tuned classical pipeline** caught the most unrelated episodes. Its linear SVM used word and character TF-IDF features for relevance, and logistic regression predicted the order stage. Compared with the word baseline, it filtered two more unrelated episodes at the cost of missing one more customer request.
 
-![Precision–recall curves for the word baseline and tuned classical model on a local phone-grouped holdout](readme-assets/precision-recall.png)
+| Model | Average precision for unrelated episodes | End-to-end macro F1 |
+| --- | ---: | ---: |
+| Word baseline | 0.588 | 0.484 |
+| Tuned classical | **0.703** | **0.587** |
+| Joint MuRIL | 0.432 | 0.464 |
 
-Here, **recall** is the share of unrelated episodes caught. **Precision** is the share of flagged episodes that were actually unrelated. The dashed line shows how often an unrelated episode occurs in the test set. This local rerun used a different phone-grouped split from the Colab run above, with 19 unrelated episodes out of 542. It compares the two classical models. The Colab notebook plots the same curves for all three models, including MuRIL, in its final comparison.
+Average precision summarizes performance across relevance thresholds. End-to-end macro F1 includes mistakes made by either the relevance filter or the stage classifier. The matrices and scores use the recorded Colab results.
 
-## Where an LLM could help
+## When would an LLM help?
 
-![Share of held-out episodes handled locally and estimated input tokens saved](readme-assets/llm-handoff.png)
+Because the word baseline missed the fewest requests, I paired it with the tuned stage classifier in a follow-up simulation. I selected both cutoffs on validation phones.
 
-The local system accepted an unrelated label when the order score was below **0.8968**. It accepted an order and its status when the order score cleared that cutoff and the status score was at least **0.8772**. Everything else went into the simulated LLM queue. I selected both cutoffs on validation phones and measured the result on test phones.
+| Decision | Rule | Test episodes | Observed errors |
+| --- | --- | ---: | --- |
+| Filter as unrelated | Order score below 0.8968 | 7 | 1 missed request |
+| Accept order and stage | Order score at least 0.8968 and stage score at least 0.8772 | 218 | 20 incorrect relevance or stage predictions |
+| Defer to an LLM | Remaining episodes | 318 | Unevaluated |
 
-On **543 held-out episodes**, the local models handled **225** and deferred **318 (58.6%)**. The system incorrectly filtered **1 of 530 genuine order-related episodes**, and **20 of the 218** automatically accepted orders had an incorrect order or status prediction (**9.2%**). The simulation estimated **47.4% fewer input tokens** than sending everything to an LLM. This uses transcript lengths estimated with the MuRIL tokenizer and excludes prompt overhead, output tokens, and provider pricing. No transcripts were sent to an LLM, and the experiment did not measure production savings or LLM accuracy.
+The local models handled **225 of 543 episodes**. Deferring the rest would reduce estimated transcript input tokens by **47.4%** compared with sending every episode. I used the MuRIL tokenizer and excluded prompt overhead, output tokens, and pricing. The simulation made no LLM calls, so the accuracy of deferred decisions remains unknown.
 
-![Handoff outcomes showing the counts and errors for episodes handled locally and the count deferred to the simulated LLM](readme-assets/handoff-outcomes.png)
+## Limits and next test
 
-The evaluation figures use aggregate results from the executed Colab notebook.
+Only 13 test episodes were unrelated, so one case moves unrelated recall by 7.7 percentage points. I also chose the follow-up model combination after seeing the benchmark and reused the test split. I would next evaluate the fixed pipeline on independently reviewed chats from new phones, scoring each conversation as messages arrive. The current experiment uses complete episodes.
 
-## What the results support
-
-The benchmark uses completed episodes. A live system making decisions while messages are still coming in would need its own evaluation. The handoff comparison is exploratory because I chose the filter after seeing the earlier held-out results and reused that split. A fresh, independently reviewed batch would test whether the tradeoff holds, especially for the 13 unrelated test episodes and rare fulfillment statuses.
-
-The [notebook](WhatsApp%20order%20parser%20colab.ipynb) contains the segmentation, model benchmark, and handoff simulation. The confidential dataset and checkpoints are excluded. Running the notebook requires authorized access to the private episode archive. The figures show the recorded Colab run.
+The notebook requires authorized access to the private episode archive. Customer messages, identifiers, and checkpoints are excluded from this repository.
